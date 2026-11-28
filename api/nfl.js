@@ -121,8 +121,8 @@ async function requireAdmin(code) {
   if (!ok) { await recordFail('~admin'); throw err(401, 'Wrong admin code.'); }
 }
 function cleanAdminCode(value) {
-  const code = String(value || '');
-  if (code.length < 6 || code.length > 100) throw err(400, 'The admin code needs at least 6 characters.');
+  const code = String(value || '').trim();
+  if (!/^\d{4}$/.test(code)) throw err(400, 'The admin code must be 4 numbers.');
   return code;
 }
 

@@ -454,11 +454,9 @@ $('pastBox').addEventListener('toggle', () => { if (state) renderPast(state.fine
 
 function updateHint() {
   const v = $('siName').value, admin = v === '~admin', pin = $('siPin');
-  $('siPinLabel').textContent = admin ? 'Admin code' : '4-digit PIN';
-  if (admin) { pin.removeAttribute('pattern'); pin.removeAttribute('maxlength'); pin.setAttribute('inputmode', 'text'); }
-  else { pin.setAttribute('pattern', '\\d{4}'); pin.setAttribute('maxlength', '4'); pin.setAttribute('inputmode', 'numeric'); }
+  $('siPinLabel').textContent = admin ? '4-digit admin code' : '4-digit PIN';
   const p = state && state.players.find((x) => x.id === v);
-  $('siHint').textContent = admin ? 'Enter the admin code.' : !p ? '' : p.hasPin ? 'Enter the PIN you set earlier. Forgotten it? Ask the admin to reset it.' : 'First time: the PIN you enter now becomes your PIN. Remember it.';
+  $('siHint').textContent = admin ? 'Enter the 4-digit admin code.' : !p ? '' : p.hasPin ? 'Enter the PIN you set earlier. Forgotten it? Ask the admin to reset it.' : 'First time: the PIN you enter now becomes your PIN. Remember it.';
 }
 $('siName').addEventListener('change', updateHint);
 
@@ -508,7 +506,7 @@ function renderAdmin() {
   const addInput = h('input', { placeholder: 'New player name', maxlength: '30', 'aria-label': 'New player name', required: '' });
   const link = location.origin + '/nfl';
   const linkInput = h('input', { value: link, readonly: '', 'aria-label': 'Team link' });
-  const codeInput = h('input', { type: 'password', placeholder: 'New admin code (6+ characters)', minlength: '6', autocomplete: 'new-password', 'aria-label': 'New admin code', required: '' });
+  const codeInput = h('input', { type: 'password', inputmode: 'numeric', pattern: '\\d{4}', maxlength: '4', placeholder: 'New 4-digit admin code', autocomplete: 'new-password', 'aria-label': 'New admin code', required: '' });
 
   body.replaceChildren(
     h('div', { class: 'sub', style: 'margin-top:0' }, 'Share with the team'),
