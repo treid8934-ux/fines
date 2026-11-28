@@ -1,0 +1,13 @@
+{
+  "name": "NFL Chat Fines Ladder",
+  "short_name": "NFL Fines",
+  "start_url": "/nfl/",
+  "scope": "/nfl/",
+  "display": "standalone",
+  "background_color": "#EEF0F4",
+  "theme_color": "#13274F",
+  "icons": [
+    { "src": "/nfl/icon-192.png", "sizes": "192x192", "type": "image/png" },
+    { "src": "/nfl/icon-512.png", "sizes": "512x512", "type": "image/png" }
+  ]
+}
