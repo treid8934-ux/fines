@@ -10,6 +10,7 @@ const ADMIN_CODE = '';
 // Only used the very first time the site runs. After that, manage players from the Admin screen.
 const STARTING_PLAYERS = Array.from({ length: 12 }, (_, i) => 'Player ' + (i + 1));   // rename these from the Admin screen
 const MAX_FINE = 500;      // biggest single fine allowed, in dollars
+const VOTES_NEEDED = 6;   // agree votes to pass a fine (or disagree votes to throw it out), whatever the group size
 // Fines have no time limit: they stay open until the team decides, or the admin closes voting.
 // -------------------------------------------------------------------------
 
@@ -56,7 +57,7 @@ async function getPlayers() {
 const savePlayer = (p) => redis([['HSET', K.players, p.id, JSON.stringify(p)]]);
 const activeOf = (players) => players.filter((p) => !p.removed);
 // Majority of everyone except the fined player: 5 of 9 for a team of ten.
-const needFor = (players) => Math.floor((activeOf(players).length - 1) / 2) + 1;
+const needFor = () => VOTES_NEEDED;
 
 function cleanName(value, players, exceptId) {
   const name = String(value || '').replace(/\s+/g, ' ').trim().slice(0, 30);
@@ -128,7 +129,7 @@ function cleanAdminCode(value) {
 
 // ---- Fines ---------------------------------------------------------------
 function statusOf(fine, votes, now) {
-  const need = fine.need || 5;
+  const need = VOTES_NEEDED;   // applies to every fine, including ones written before this change
   let yes = 0, no = 0;
   for (const v of Object.values(votes)) v === 'yes' ? yes++ : no++;
   if (yes >= need) return 'passed';
@@ -176,7 +177,7 @@ async function getState(players) {
   await settleOldFines(list, allVotes, players, now);
   const fines = list.map((f) => {
     f.votes = votesFor(f, allVotes, players);
-    f.need = f.need || 5;
+    f.need = VOTES_NEEDED;
     f.status = statusOf(f, f.votes, now);
     return f;
   }).sort((a, b) => b.createdAt - a.createdAt);
