@@ -150,13 +150,18 @@ async function notify(players, skip, title, body) {
     const [raw] = await redis([['HGETALL', K.push]]);
     const activeIds = new Set(activeOf(players).map((p) => p.id));
     const subs = Object.entries(toObj(raw)).map(([endpoint, v]) => ({ endpoint, ...parse(v) }))
-      .filter((s) => activeIds.has(s.player) && !skip.includes(s.player));
+      .filter((s) => (activeIds.has(s.player) || s.player === '~admin') && !skip.includes(s.player));
     const payload = JSON.stringify({ title, body, url: '/nfl/' });
     const dead = [];
     await Promise.all(subs.map((s) => webpush.sendNotification(s.sub, payload, { TTL: 86400, timeout: 5000 })
       .catch((e) => { if (e.statusCode === 404 || e.statusCode === 410) dead.push(s.endpoint); else console.error('Push failed:', e.statusCode || e.message); })));
     if (dead.length) await redis([['HDEL', K.push, ...dead]]);
   } catch (e) { console.error('Notify error:', e.message); }
+}
+async function saveSub(who, sub) {
+  sub = sub || {};
+  if (typeof sub.endpoint !== 'string' || !/^https:\/\//.test(sub.endpoint) || !sub.keys || !sub.keys.p256dh || !sub.keys.auth) throw err(400, "Couldn't turn on notifications on this phone.");
+  await redis([['HSET', K.push, sub.endpoint, JSON.stringify({ player: who, sub: { endpoint: sub.endpoint, keys: { p256dh: String(sub.keys.p256dh), auth: String(sub.keys.auth) } } })]]);
 }
 const nameIn = (players, id) => (players.find((p) => p.id === id) || { name: 'Someone' }).name;
 const moneyStr = (n) => '$' + (n % 1 ? n.toFixed(2) : String(n));
@@ -310,7 +315,7 @@ async function getState(players) {
   return {
     players: players.map((p) => ({ id: p.id, name: p.name, removed: !!p.removed, hasPin: !!pinMap[p.id], hasEmail: !!emailMap[p.id] })),
     fines,
-    config: { votesNeeded: needFor(players), maxFine: MAX_FINE, email: mailReady(), pushKey: pushReady() ? process.env.VAPID_PUBLIC_KEY : null },
+    config: { votesNeeded: needFor(players), maxFine: MAX_FINE, email: mailReady(), pushKey: pushReady() ? process.env.VAPID_PUBLIC_KEY : null, version: process.env.VERCEL_GIT_COMMIT_SHA || '' },
   };
 }
 
@@ -362,13 +367,10 @@ module.exports = async (req, res) => {
         break;
       }
 
-      case 'push_subscribe': {   // this phone wants notifications for this player
+      case 'push_subscribe':   // this phone wants notifications for this player
         await signIn(players, b.player, b.pin);
-        const sub = b.sub || {};
-        if (typeof sub.endpoint !== 'string' || !/^https:\/\//.test(sub.endpoint) || !sub.keys || !sub.keys.p256dh || !sub.keys.auth) throw err(400, "Couldn't turn on notifications on this phone.");
-        await redis([['HSET', K.push, sub.endpoint, JSON.stringify({ player: b.player, sub: { endpoint: sub.endpoint, keys: { p256dh: String(sub.keys.p256dh), auth: String(sub.keys.auth) } } })]]);
+        await saveSub(b.player, b.sub);
         break;
-      }
 
       case 'push_unsubscribe':   // the endpoint is a long secret only this phone knows
         if (b.endpoint) await redis([['HDEL', K.push, String(b.endpoint)]]);
@@ -481,6 +483,10 @@ module.exports = async (req, res) => {
 
       case 'admin_reset_pin':   // wipes their PIN and makes a new setup link
         await makeInvite(players, b.player);
+        break;
+
+      case 'admin_push_subscribe':   // the admin's phone gets every notification too
+        await saveSub('~admin', b.sub);
         break;
 
       case 'admin_set_email': {   // blank clears it

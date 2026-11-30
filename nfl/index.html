@@ -313,6 +313,7 @@ async function load() {
     const r = await fetch(API, { cache: 'no-store' });
     const data = await r.json();
     if (!r.ok) throw new Error(data.error);
+    if (state && state.config.version && data.config.version && data.config.version !== state.config.version && !setupFor) { location.reload(); return; }
     state = data; render();
   } catch (e) {
     if (!state) for (const id of ['ladder', 'open', 'history']) $(id).replaceChildren(h('div', { class: 'empty' }, "Can't reach the fines database. " + (e.message || '')));
@@ -539,11 +540,11 @@ const b64ToBytes = (s) => { const b = atob((s + '='.repeat((4 - s.length % 4) % 
 
 function renderPush() {
   const key = state && state.config.pushKey;
-  const show = !!(key && isPlayer());
+  const show = !!key;
   $('pushSec').hidden = !show;
   if (!show) return;
-  const mode = pushSub ? 'on' : isIOS && !standalone() ? 'ios-browser' : !pushSupported() ? 'unsupported' : Notification.permission === 'denied' ? 'blocked' : 'off';
-  const sig = mode + (swReg ? 1 : 0);
+  const mode = pushSub ? 'on' : isIOS && !standalone() ? 'ios-browser' : !me ? 'signin' : !pushSupported() ? 'unsupported' : Notification.permission === 'denied' ? 'blocked' : 'off';
+  const sig = mode + (swReg ? 1 : 0) + (isAdmin() ? 'a' : '');
   if (sig === pushSig) return;
   pushSig = sig;
   const text = (t) => h('p', { class: 'meta', style: 'margin:0', 'aria-live': 'polite' }, t);
@@ -552,6 +553,7 @@ function renderPush() {
     h('span', { style: 'font-weight:700' }, '🔔 Notifications are on'), h('button', { class: 'ghost', onclick: (e) => run(e.currentTarget, pushOff) }, 'Turn off')),
     text("You'll get one when a fine goes up and when a fine is approved."));
   else if (mode === 'ios-browser') body.replaceChildren(text('Want a notification when fines go up or get approved? Add this site to your Home Screen (Share, then Add to Home Screen), open it from there, and turn notifications on.'));
+  else if (mode === 'signin') body.replaceChildren(text('Sign in to turn on notifications for new and approved fines.'));
   else if (mode === 'unsupported') body.replaceChildren(text("This browser can't show notifications from the site."));
   else if (mode === 'blocked') body.replaceChildren(text('Notifications are blocked for this site. Turn them on in your phone settings, then come back here.'));
   else body.replaceChildren(h('div', { class: 'split', style: 'align-items:center;flex-wrap:wrap' },
@@ -562,7 +564,7 @@ async function pushOn() {
   const perm = await Notification.requestPermission();
   if (perm !== 'granted') { pushSig = ''; renderPush(); throw new Error('Notifications weren\'t allowed.'); }
   const sub = await swReg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: b64ToBytes(state.config.pushKey) });
-  await post('push_subscribe', { sub: sub.toJSON() });
+  await post(isAdmin() ? 'admin_push_subscribe' : 'push_subscribe', { sub: sub.toJSON() });
   pushSub = sub; pushSig = ''; renderPush(); toast('Notifications are on.');
 }
 async function pushOff() {
