@@ -282,7 +282,7 @@ function store(key, val) {
 let state = null;
 // me is { id, pin } for a player, or { admin: true, pin } for the admin.
 let me = null; try { me = JSON.parse(store('nfl_me') || 'null'); } catch (e) {}
-let adminSig = '', invites = [], emails = {}, mailOn = false;
+let adminSig = '', invites = [], emails = {}, mailOn = false, pushCounts = {};
 let setupCode = (location.hash.match(/setup=([\w-]+)/) || [])[1] || null, setupFor = null;
 
 const isAdmin = () => !!(me && me.admin);
@@ -334,6 +334,7 @@ async function post(action, body) {
   if (data.invites) invites = data.invites;
   if (data.emails) emails = data.emails;
   if ('mailReady' in data) mailOn = data.mailReady;
+  if (data.pushOn) pushCounts = data.pushOn;
   if (data.state) { state = data.state; render(); }
   return data;
 }
@@ -631,7 +632,7 @@ $('fineForm').addEventListener('submit', (ev) => {
 function renderAdmin() {
   $('adminSec').hidden = !isAdmin();
   if (!isAdmin()) { adminSig = ''; return; }
-  const sig = JSON.stringify([state.players, invites, emails, mailOn]);
+  const sig = JSON.stringify([state.players, invites, emails, mailOn, pushCounts]);
   if (sig === adminSig) return;   // don't wipe names being typed on the 20s refresh
   adminSig = sig;
   const body = $('adminBody');
@@ -643,8 +644,9 @@ function renderAdmin() {
     const inv = invites.find((x) => x.player === p.id);
     const status = p.hasPin ? h('span', { class: 'pstat c-yes' }, 'Set up') : inv ? h('span', { class: 'pstat', style: 'color:#B7791F' }, 'Link ready') : h('span', { class: 'pstat c-no' }, 'No link yet');
     const emailInput = h('input', { type: 'email', value: emails[p.id] || '', placeholder: 'No email', 'aria-label': 'Email for ' + p.name });
+    const bell = pushCounts[p.id] ? h('span', { class: 'pstat c-yes', title: 'Notifications on' }, '🔔 On') : h('span', { class: 'pstat', style: 'color:var(--muted)' }, '🔕 Off');
     return h('div', { class: 'pcard' },
-     h('div', { class: 'prow' }, input, status,
+     h('div', { class: 'prow' }, input, status, bell,
       h('button', { class: 'ghost', onclick: (e) => act('admin_player_rename', { player: p.id, playerName: input.value }, 'Name saved.')(e) }, 'Save name')),
      h('div', { class: 'prow' }, emailInput,
       h('button', { class: 'ghost', onclick: (e) => act('admin_set_email', { player: p.id, email: emailInput.value }, emailInput.value.trim() ? 'Email saved.' : 'Email cleared.')(e) }, 'Save email'),
@@ -669,7 +671,12 @@ function renderAdmin() {
       h('button', { onclick: async () => { try { await navigator.clipboard.writeText(link); toast('Link copied.'); } catch (e) { linkInput.select(); toast('Select the link and copy it.'); } } }, 'Copy link')),
     h('p', { class: 'meta', style: 'margin:0' }, 'This link is for viewing and signing in. To set up, each player needs their own setup link from the Players list below.'),
 
-    h('div', { class: 'sub' }, 'Players'),
+    h('div', { class: 'sub' }, 'Players ', h('button', { class: 'ghost', onclick: act('admin_check', {}, 'Refreshed.') }, 'Refresh')),
+    (() => {
+      const act2 = active(), on = act2.filter((p) => pushCounts[p.id]);
+      return h('p', { style: 'margin:0 0 6px;font-weight:700' }, '🔔 Notifications on: ' + on.length + ' of ' + act2.length + ' players' + (pushCounts['~admin'] ? ' (plus you as Admin)' : ''),
+        on.length < act2.length ? h('span', { class: 'meta', style: 'display:block;font-weight:400' }, 'Off: ' + act2.filter((p) => !pushCounts[p.id]).map((p) => p.name).join(', ')) : null);
+    })(),
     h('p', { class: 'meta', style: 'margin:0 0 10px' }, (mailOn ? "Players set up from the sign-in screen with their email: they get a link that works once, for 24 hours, and their email is saved when they use it. Change an email here if someone used the wrong one, then tap Email link. " : '') + "You can also make a setup link and send it privately (not in the group chat). If someone says a vote on their account wasn't them, tap New link: their old PIN stops working straight away."),
     ...playerRows,
     h('form', { class: 'prow', onsubmit: (ev) => { ev.preventDefault(); run(ev.submitter, async () => { await post('admin_player_add', { playerName: addInput.value }); toast('Player added.'); }); } },

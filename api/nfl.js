@@ -535,6 +535,10 @@ module.exports = async (req, res) => {
       const [em] = await redis([['HGETALL', K.emails]]);
       extra.emails = toObj(em);   // admin only
       extra.mailReady = mailReady();
+      // Admin only: how many phones each player has notifications on for.
+      const [subs] = await redis([['HGETALL', K.push]]);
+      extra.pushOn = {};
+      for (const v of Object.values(toObj(subs))) { const who = parse(v).player; extra.pushOn[who] = (extra.pushOn[who] || 0) + 1; }
     }
     return res.status(200).json({ ok: true, ...extra, state: await getState(players) });
   } catch (e) {
