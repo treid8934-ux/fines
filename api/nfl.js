@@ -11,6 +11,7 @@ const ADMIN_CODE = '';
 const STARTING_PLAYERS = Array.from({ length: 12 }, (_, i) => 'Player ' + (i + 1));   // rename these from the Admin screen
 const MAX_FINE = 500;      // biggest single fine allowed, in dollars
 const VOTES_NEEDED = 6;   // agree votes to pass a fine (or disagree votes to throw it out), whatever the group size
+const SETUP_LINK_DAYS = 7;   // how long a player's personal setup link works for
 // Fines have no time limit: they stay open until the team decides, or the admin closes voting.
 // -------------------------------------------------------------------------
 
@@ -19,6 +20,7 @@ const DB_TOKEN = process.env.KV_REST_API_TOKEN || process.env.UPSTASH_REDIS_REST
 // Uses the same database as the Richmond Royals site, but every key starts with nfl: so the data is completely separate.
 const K = {
   players: 'nfl:players', pins: 'nfl:pins', fines: 'nfl:fines', votes: 'nfl:votes', fail: 'nfl:fail:', admin: 'nfl:admin',
+  invites: 'nfl:invites',   // setup link code -> { player, exp }
 };
 const startingAdminCode = () => String(ADMIN_CODE || process.env.ADMIN_PIN || '7303');
 
@@ -82,30 +84,59 @@ function verifyPin(pin, stored) {
   const b = crypto.scryptSync(pin, salt || '', 32);
   return a.length === b.length && crypto.timingSafeEqual(a, b);
 }
+// 5 wrong PINs locks that name for an hour.
 async function throttle(who) {
   const [n] = await redis([['GET', K.fail + who]]);
-  if (Number(n) >= 8) throw err(429, 'Too many wrong tries. Try again in 10 minutes.');
+  if (Number(n) >= 5) throw err(429, 'Too many wrong PINs. This name is locked for an hour. The admin can unlock it with a new setup link.');
 }
 async function recordFail(who) {
-  await redis([['INCR', K.fail + who], ['EXPIRE', K.fail + who, 600]]);
+  const [n] = await redis([['INCR', K.fail + who]]);
+  if (n === 1) await redis([['EXPIRE', K.fail + who, 3600]]);
 }
 
-// Checks a player's PIN. If allowCreate and they have no PIN yet, this PIN becomes theirs.
-async function signIn(players, id, pin, allowCreate) {
+// Checks a player's PIN. Players can no longer claim a name by signing in:
+// a PIN can only be set from the personal setup link the admin sends them.
+async function signIn(players, id, pin) {
   const player = activeOf(players).find((p) => p.id === id);
   if (!player) throw err(400, 'Pick your name first.');
   pin = String(pin || '');
   if (!/^\d{4}$/.test(pin)) throw err(400, 'PIN must be 4 digits.');
   await throttle(id);
-  let [stored] = await redis([['HGET', K.pins, id]]);
-  if (!stored) {
-    if (!allowCreate) throw err(401, 'Sign in again to set your PIN.');
-    const [set] = await redis([['HSETNX', K.pins, id, hashPin(pin)]]);
-    if (set === 1) return true;
-    [stored] = await redis([['HGET', K.pins, id]]);
-  }
+  const [stored] = await redis([['HGET', K.pins, id]]);
+  if (!stored) throw err(401, player.name + " isn't set up. Ask the admin for your personal setup link.");
   if (!verifyPin(pin, stored)) { await recordFail(id); throw err(401, 'Wrong PIN for ' + player.name + '.'); }
-  return false;
+}
+
+// ---- Setup links ---------------------------------------------------------
+// Making a link wipes that player's PIN straight away (so whoever had it is locked out)
+// and cancels any earlier link for them. The link works once.
+async function makeInvite(players, id) {
+  findPlayer(players, id);
+  const [raw] = await redis([['HGETALL', K.invites]]);
+  const old = Object.entries(toObj(raw)).filter(([, v]) => parse(v).player === id).map(([k]) => k);
+  const code = crypto.randomBytes(12).toString('base64url');
+  const cmds = [['HDEL', K.pins, id], ['DEL', K.fail + id], ['HSET', K.invites, code, JSON.stringify({ player: id, exp: Date.now() + SETUP_LINK_DAYS * 86400000 })]];
+  if (old.length) cmds.push(['HDEL', K.invites, ...old]);
+  await redis(cmds);
+}
+async function getInvite(players, code) {
+  code = String(code || '');
+  const [raw] = code ? await redis([['HGET', K.invites, code]]) : [null];
+  const inv = raw && parse(raw);
+  if (!inv || inv.exp < Date.now() || !activeOf(players).some((p) => p.id === inv.player)) throw err(404, "That setup link doesn't work. It may have been used already or expired. Ask the admin for a new one.");
+  return inv;
+}
+// Admin-only: the links still waiting to be used.
+async function listInvites(players) {
+  const [raw] = await redis([['HGETALL', K.invites]]);
+  const now = Date.now(), out = [], dead = [];
+  for (const [code, v] of Object.entries(toObj(raw))) {
+    const inv = parse(v);
+    if (inv.exp < now || !activeOf(players).some((p) => p.id === inv.player)) dead.push(code);
+    else out.push({ player: inv.player, code, exp: inv.exp });
+  }
+  if (dead.length) await redis([['HDEL', K.invites, ...dead]]);
+  return out;
 }
 
 // Uses the code saved from the Admin screen if there is one, otherwise the starting code above.
@@ -202,11 +233,28 @@ module.exports = async (req, res) => {
 
     switch (action) {
       case 'login':
-        extra.created = await signIn(players, b.player, b.pin, true);
+        await signIn(players, b.player, b.pin);
         break;
 
+      case 'setup_check':   // who is this setup link for?
+        extra.player = (await getInvite(players, b.code)).player;
+        break;
+
+      case 'setup': {
+        const inv = await getInvite(players, b.code);
+        const pin = String(b.newPin || '');
+        if (!/^\d{4}$/.test(pin)) throw err(400, 'PIN must be 4 digits.');
+        if (/^(\d)\1{3}$/.test(pin) || ['1234', '4321', '0123', '9876'].includes(pin)) throw err(400, 'Too easy to guess. Pick a different PIN.');
+        // HDEL returns 1 only for the first request to use the link, so it can't be used twice.
+        const [used] = await redis([['HDEL', K.invites, String(b.code)]]);
+        if (used !== 1) throw err(404, 'That setup link has already been used.');
+        await redis([['HSET', K.pins, inv.player, hashPin(pin)], ['DEL', K.fail + inv.player]]);
+        extra.player = inv.player;
+        break;
+      }
+
       case 'create': {
-        await signIn(players, b.player, b.pin, false);
+        await signIn(players, b.player, b.pin);
         if (!activeOf(players).some((p) => p.id === b.target)) throw err(400, 'Pick who is being fined.');
         const reason = String(b.reason || '').trim().slice(0, 200);
         if (!reason) throw err(400, 'Say what they did.');
@@ -223,7 +271,7 @@ module.exports = async (req, res) => {
       }
 
       case 'vote': {
-        await signIn(players, b.player, b.pin, false);
+        await signIn(players, b.player, b.pin);
         if (b.vote !== 'yes' && b.vote !== 'no') throw err(400, 'Vote must be agree or disagree.');
         const fine = await getFine(b.id);
         if (fine.target === b.player) throw err(403, "You can't vote on your own fine.");
@@ -288,10 +336,20 @@ module.exports = async (req, res) => {
         break;
       }
 
-      case 'admin_reset_pin':
-        findPlayer(players, b.player);
-        await redis([['HDEL', K.pins, b.player], ['DEL', K.fail + b.player]]);
+      case 'admin_reset_pin':   // wipes their PIN and makes a new setup link
+        await makeInvite(players, b.player);
         break;
+
+      case 'admin_reset_all_pins':   // everyone gets a new setup link; every current PIN stops working
+        for (const p of activeOf(players)) await makeInvite(players, p.id);
+        break;
+
+      case 'admin_remove_vote': {   // removes one vote; the fine is then re-decided on what's left
+        const fine = await getFine(b.id);
+        findPlayer(players, b.voter);
+        await redis([['HDEL', K.votes, fine.id + '|' + b.voter]]);
+        break;
+      }
 
       case 'admin_reset_season':   // clears fines; players and PINs stay
         await redis([['DEL', K.fines, K.votes]]);
@@ -302,6 +360,7 @@ module.exports = async (req, res) => {
     }
 
     players = await getPlayers();
+    if (action.startsWith('admin_')) extra.invites = await listInvites(players);
     return res.status(200).json({ ok: true, ...extra, state: await getState(players) });
   } catch (e) {
     return res.status(e.status || 500).json({ error: e.message || 'Something went wrong.' });
