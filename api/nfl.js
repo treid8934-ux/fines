@@ -11,7 +11,11 @@ const ADMIN_CODE = '';
 const STARTING_PLAYERS = Array.from({ length: 12 }, (_, i) => 'Player ' + (i + 1));   // rename these from the Admin screen
 const MAX_FINE = 500;      // biggest single fine allowed, in dollars
 const VOTES_NEEDED = 6;   // agree votes to pass a fine (or disagree votes to throw it out), whatever the group size
-const SETUP_LINK_DAYS = 7;   // how long a player's personal setup link works for
+const SETUP_LINK_DAYS = 7;   // how long a setup link made on the Admin screen works for
+const EMAIL_LINK_HOURS = 24; // how long an emailed link works for
+const SITE_URL = process.env.SITE_URL || 'https://fines-mu.vercel.app';   // emailed links always point here
+// Email is sent through the account in these Vercel settings: SMTP_USER (the address) and SMTP_PASS
+// (its app password). SMTP_HOST / SMTP_PORT are only needed for a non-Gmail account.
 // Fines have no time limit: they stay open until the team decides, or the admin closes voting.
 // -------------------------------------------------------------------------
 
@@ -20,7 +24,9 @@ const DB_TOKEN = process.env.KV_REST_API_TOKEN || process.env.UPSTASH_REDIS_REST
 // Uses the same database as the Richmond Royals site, but every key starts with nfl: so the data is completely separate.
 const K = {
   players: 'nfl:players', pins: 'nfl:pins', fines: 'nfl:fines', votes: 'nfl:votes', fail: 'nfl:fail:', admin: 'nfl:admin',
-  invites: 'nfl:invites',   // setup link code -> { player, exp }
+  invites: 'nfl:invites',   // setup link code -> { player, exp, email? }
+  emails: 'nfl:emails',     // player -> confirmed email
+  mail: 'nfl:mail:',        // emails sent per player / overall in the last hour
 };
 const startingAdminCode = () => String(ADMIN_CODE || process.env.ADMIN_PIN || '7303');
 
@@ -110,14 +116,65 @@ async function signIn(players, id, pin) {
 // ---- Setup links ---------------------------------------------------------
 // Making a link wipes that player's PIN straight away (so whoever had it is locked out)
 // and cancels any earlier link for them. The link works once.
-async function makeInvite(players, id) {
+// Emailed links (wipe: false) leave the current PIN working until the link is used,
+// so asking for a reset email can't lock anyone out.
+async function makeInvite(players, id, { wipe = true, email = null } = {}) {
   findPlayer(players, id);
   const [raw] = await redis([['HGETALL', K.invites]]);
   const old = Object.entries(toObj(raw)).filter(([, v]) => parse(v).player === id).map(([k]) => k);
   const code = crypto.randomBytes(12).toString('base64url');
-  const cmds = [['HDEL', K.pins, id], ['DEL', K.fail + id], ['HSET', K.invites, code, JSON.stringify({ player: id, exp: Date.now() + SETUP_LINK_DAYS * 86400000 })]];
+  const inv = { player: id, exp: Date.now() + (email ? EMAIL_LINK_HOURS * 3600000 : SETUP_LINK_DAYS * 86400000) };
+  if (email) inv.email = email;
+  const cmds = [['HSET', K.invites, code, JSON.stringify(inv)]];
+  if (wipe) cmds.push(['HDEL', K.pins, id], ['DEL', K.fail + id]);
   if (old.length) cmds.push(['HDEL', K.invites, ...old]);
   await redis(cmds);
+  return code;
+}
+
+// ---- Email -----------------------------------------------------------------
+const mailReady = () => !!(process.env.SMTP_USER && process.env.SMTP_PASS);
+function cleanEmail(value) {
+  const email = String(value || '').trim().toLowerCase();
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 120) throw err(400, 'Enter a proper email address.');
+  return email;
+}
+async function mailLimit(id) {
+  if (!mailReady()) throw err(503, "Email isn't switched on yet. Ask the admin for a setup link.");
+  const [n, all] = await redis([['INCR', K.mail + id], ['INCR', K.mail + '~all']]);
+  if (n === 1) await redis([['EXPIRE', K.mail + id, 3600]]);
+  if (all === 1) await redis([['EXPIRE', K.mail + '~all', 3600]]);
+  if (n > 3) throw err(429, 'Too many emails for this name. Try again in an hour.');
+  if (all > 60) throw err(429, 'The site has sent a lot of emails this hour. Try again later.');
+}
+let transport;
+async function sendMail(to, subject, text, html) {
+  if (!mailReady()) throw err(503, "Email isn't switched on yet. Ask the admin for a setup link.");
+  if (!transport) {
+    const nodemailer = require('nodemailer');
+    const port = Number(process.env.SMTP_PORT || 465);
+    transport = nodemailer.createTransport({
+      host: process.env.SMTP_HOST || 'smtp.gmail.com', port, secure: port === 465,
+      auth: { user: process.env.SMTP_USER, pass: process.env.SMTP_PASS },
+    });
+  }
+  try {
+    await transport.sendMail({ from: { name: 'NFL Chat Fines', address: process.env.SMTP_USER }, to, subject, text, html });
+  } catch (e) {
+    console.error('Email failed:', e.message);
+    throw err(502, "The email couldn't be sent. Try again, or ask the admin for a setup link.");
+  }
+}
+async function emailLink(players, id, email) {
+  const name = findPlayer(players, id).name;
+  const url = SITE_URL + '/nfl/#setup=' + await makeInvite(players, id, { wipe: false, email });
+  await sendMail(email, 'Your NFL Chat Fines link',
+    'Hi ' + name + ',\n\nTap this link to set your PIN for the NFL Chat Fines Ladder:\n' + url +
+    '\n\nIt works once and expires in ' + EMAIL_LINK_HOURS + ' hours. If you didn\'t ask for this, ignore this email and nothing changes.',
+    '<div style="font-family:Arial,sans-serif;font-size:16px;color:#111A2E;max-width:480px">' +
+    '<p>Hi ' + name.replace(/[<>&"]/g, '') + ',</p><p>Tap the button to set your PIN for the NFL Chat Fines Ladder.</p>' +
+    '<p><a href="' + url + '" style="display:inline-block;background:#13274F;color:#fff;padding:12px 20px;border-radius:8px;text-decoration:none;font-weight:bold">Set my PIN</a></p>' +
+    '<p style="color:#56607A;font-size:13px">It works once and expires in ' + EMAIL_LINK_HOURS + " hours. If you didn't ask for this, ignore this email and nothing changes.</p></div>");
 }
 async function getInvite(players, code) {
   code = String(code || '');
@@ -202,7 +259,8 @@ async function getFine(id) {
 
 // ---- What the public page is allowed to see ------------------------------
 async function getState(players) {
-  const [pins, finesRaw, votesRaw] = await redis([['HGETALL', K.pins], ['HGETALL', K.fines], ['HGETALL', K.votes]]);
+  const [pins, finesRaw, votesRaw, emailsRaw] = await redis([['HGETALL', K.pins], ['HGETALL', K.fines], ['HGETALL', K.votes], ['HGETALL', K.emails]]);
+  const emailMap = toObj(emailsRaw);
   const pinMap = toObj(pins), allVotes = toObj(votesRaw), now = Date.now();
   const list = parseAll(finesRaw);
   await settleOldFines(list, allVotes, players, now);
@@ -213,9 +271,9 @@ async function getState(players) {
     return f;
   }).sort((a, b) => b.createdAt - a.createdAt);
   return {
-    players: players.map((p) => ({ id: p.id, name: p.name, removed: !!p.removed, hasPin: !!pinMap[p.id] })),
+    players: players.map((p) => ({ id: p.id, name: p.name, removed: !!p.removed, hasPin: !!pinMap[p.id], hasEmail: !!emailMap[p.id] })),
     fines,
-    config: { votesNeeded: needFor(players), maxFine: MAX_FINE },
+    config: { votesNeeded: needFor(players), maxFine: MAX_FINE, email: mailReady() },
   };
 }
 
@@ -236,6 +294,37 @@ module.exports = async (req, res) => {
         await signIn(players, b.player, b.pin);
         break;
 
+      // Sign-in screen: "First time or forgot your PIN?"
+      case 'request_link': {
+        const p = activeOf(players).find((x) => x.id === b.player);
+        if (!p) throw err(400, 'Pick your name first.');
+        const email = cleanEmail(b.email);
+        const [onFile, pin] = await redis([['HGET', K.emails, p.id], ['HGET', K.pins, p.id]]);
+        if (onFile) {
+          // Only ever emails the address on file. The reply is the same either way, so nobody can test addresses.
+          if (onFile === email) { await mailLimit(p.id); await emailLink(players, p.id, email); }
+          extra.message = "If that's the email on file for " + p.name + ', a link is on its way. Check your junk folder too.';
+        } else if (pin) {
+          throw err(409, p.name + ' already has a PIN but no email yet. Sign in with your PIN and add your email, or ask the admin.');
+        } else {
+          await mailLimit(p.id);
+          await emailLink(players, p.id, email);
+          extra.message = 'Link sent to ' + email + '. Check your junk folder too.';
+        }
+        break;
+      }
+
+      case 'add_email': {   // a signed-in player with no email yet; confirmed when they use the emailed link
+        await signIn(players, b.player, b.pin);
+        const [onFile] = await redis([['HGET', K.emails, b.player]]);
+        if (onFile) throw err(409, 'You already have an email on file. Ask the admin to change it.');
+        const email = cleanEmail(b.email);
+        await mailLimit(b.player);
+        await emailLink(players, b.player, email);
+        extra.message = 'Link sent to ' + email + '. Tap it and set your PIN (it can be the same one) to confirm your email.';
+        break;
+      }
+
       case 'setup_check':   // who is this setup link for?
         extra.player = (await getInvite(players, b.code)).player;
         break;
@@ -248,7 +337,9 @@ module.exports = async (req, res) => {
         // HDEL returns 1 only for the first request to use the link, so it can't be used twice.
         const [used] = await redis([['HDEL', K.invites, String(b.code)]]);
         if (used !== 1) throw err(404, 'That setup link has already been used.');
-        await redis([['HSET', K.pins, inv.player, hashPin(pin)], ['DEL', K.fail + inv.player]]);
+        const cmds = [['HSET', K.pins, inv.player, hashPin(pin)], ['DEL', K.fail + inv.player]];
+        if (inv.email) cmds.push(['HSET', K.emails, inv.player, inv.email]);   // email confirmed by using the link
+        await redis(cmds);
         extra.player = inv.player;
         break;
       }
@@ -340,6 +431,27 @@ module.exports = async (req, res) => {
         await makeInvite(players, b.player);
         break;
 
+      case 'admin_set_email': {   // blank clears it
+        const p = findPlayer(players, b.player);
+        const raw = String(b.email || '').trim();
+        await redis([raw ? ['HSET', K.emails, p.id, cleanEmail(raw)] : ['HDEL', K.emails, p.id]]);
+        break;
+      }
+
+      case 'admin_email_link': {   // emails a link to the address on file; their PIN keeps working until it's used
+        const p = findPlayer(players, b.player);
+        const [email] = await redis([['HGET', K.emails, p.id]]);
+        if (!email) throw err(400, p.name + " doesn't have an email yet.");
+        await emailLink(players, p.id, email);
+        break;
+      }
+
+      case 'admin_test_email': {
+        const to = cleanEmail(b.email);
+        await sendMail(to, 'NFL Chat Fines test email', 'Email is working for the NFL Chat Fines Ladder.', '<p>Email is working for the NFL Chat Fines Ladder.</p>');
+        break;
+      }
+
       case 'admin_reset_all_pins':   // everyone gets a new setup link; every current PIN stops working
         for (const p of activeOf(players)) await makeInvite(players, p.id);
         break;
@@ -360,7 +472,12 @@ module.exports = async (req, res) => {
     }
 
     players = await getPlayers();
-    if (action.startsWith('admin_')) extra.invites = await listInvites(players);
+    if (action.startsWith('admin_')) {
+      extra.invites = await listInvites(players);
+      const [em] = await redis([['HGETALL', K.emails]]);
+      extra.emails = toObj(em);   // admin only
+      extra.mailReady = mailReady();
+    }
     return res.status(200).json({ ok: true, ...extra, state: await getState(players) });
   } catch (e) {
     return res.status(e.status || 500).json({ error: e.message || 'Something went wrong.' });

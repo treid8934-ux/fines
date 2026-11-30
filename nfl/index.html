@@ -130,6 +130,8 @@
   .voters { font-size: 13px; color: var(--muted); }
   .vchip { background: transparent; border: 2px solid currentColor; padding: 2px 8px; min-height: 32px; font-size: 13px; margin: 3px 4px 0 0; }
   .vchip:hover { background: rgba(0,0,0,.05); }
+  .pcard { padding: 10px 0 4px; border-bottom: 1px dashed var(--line); margin-bottom: 8px; }
+  .pcard .prow { margin-bottom: 6px; }
   .pstat { font-size: 12px; font-weight: 700; text-transform: uppercase; letter-spacing: .04em; min-width: 88px; }
   .actions { display: flex; gap: 10px; margin-top: 12px; flex-wrap: wrap; align-items: center; }
   .actions button.yes, .actions button.no { flex: 1; min-width: 120px; padding: 12px; }
@@ -194,6 +196,18 @@
       </div>
       <p class="meta" id="siHint" style="margin:0 0 12px"></p>
       <button type="submit">Sign in</button>
+      <details id="linkBox" style="margin-top:14px">
+        <summary class="meta" style="cursor:pointer;font-size:15px;font-weight:700;color:var(--green-d)">First time, or forgot your PIN?</summary>
+        <div id="linkBody" style="margin-top:10px"></div>
+      </details>
+    </form>
+  </section>
+
+  <section id="emailSec" hidden>
+    <h2>Add your email</h2>
+    <form class="panel pad" id="emailForm">
+      <p class="meta" style="margin:0 0 10px">Add your email so you can reset your PIN yourself if you forget it. We'll send a link to confirm it.</p>
+      <div class="prow"><input id="emEmail" type="email" autocomplete="email" placeholder="you@example.com" aria-label="Your email" required><button type="submit">Send link</button></div>
     </form>
   </section>
 
@@ -264,7 +278,7 @@ function store(key, val) {
 let state = null;
 // me is { id, pin } for a player, or { admin: true, pin } for the admin.
 let me = null; try { me = JSON.parse(store('nfl_me') || 'null'); } catch (e) {}
-let adminSig = '', invites = [];
+let adminSig = '', invites = [], emails = {}, mailOn = false;
 let setupCode = (location.hash.match(/setup=([\w-]+)/) || [])[1] || null, setupFor = null;
 
 const isAdmin = () => !!(me && me.admin);
@@ -313,6 +327,8 @@ async function post(action, body) {
     throw new Error(data.error || 'Something went wrong.');
   }
   if (data.invites) invites = data.invites;
+  if (data.emails) emails = data.emails;
+  if ('mailReady' in data) mailOn = data.mailReady;
   if (data.state) { state = data.state; render(); }
   return data;
 }
@@ -405,6 +421,9 @@ function render() {
   $('who').replaceChildren(...(me ? [h('span', {}, 'Signed in as ', h('b', {}, isAdmin() ? 'Admin' : nameOf(me.id))), h('button', { class: 'ghost', onclick: signOut }, 'Switch')] : []));
   $('signin').hidden = !!me || !!setupFor;
   $('setupSec').hidden = !setupFor;
+  const meP = isPlayer() && state.players.find((x) => x.id === me.id);
+  $('emailSec').hidden = !(meP && !meP.hasEmail && state.config.email);
+  renderLinkBox();
   if (setupFor) $('setupWho').replaceChildren('Hi ', h('b', {}, nameOf(setupFor)), '. Pick the PIN you\'ll use to sign in from now on.');
   fillSelect($('siName'), [...opts, ['~admin', 'Admin']], 'Pick your name');
   fillSelect($('fTarget'), opts, 'Pick a player');
@@ -495,9 +514,39 @@ function updateHint() {
   const v = $('siName').value, admin = v === '~admin', pin = $('siPin');
   $('siPinLabel').textContent = admin ? '4-digit admin code' : '4-digit PIN';
   const p = state && state.players.find((x) => x.id === v);
-  $('siHint').textContent = admin ? 'Enter the 4-digit admin code.' : !p ? '' : p.hasPin ? 'Enter your PIN. Forgotten it? Ask the admin for a new setup link.' : p.name + " isn't set up yet. Ask the admin for your personal setup link.";
+  const mail = state && state.config.email;
+  $('siHint').textContent = admin ? 'Enter the 4-digit admin code.' : !p ? '' : p.hasPin ? 'Enter your PIN.' + (mail ? '' : ' Forgotten it? Ask the admin for a new setup link.')
+    : p.name + " isn't set up yet. " + (mail ? 'Tap "First time, or forgot your PIN?" below to get a link by email.' : 'Ask the admin for your personal setup link.');
+  renderLinkBox();
 }
 $('siName').addEventListener('change', updateHint);
+
+// "First time, or forgot your PIN?" on the sign-in screen.
+let linkSig = '';
+function renderLinkBox() {
+  if (!state) return;
+  const v = $('siName').value, p = state.players.find((x) => x.id === v);
+  const sig = JSON.stringify([v, state.config.email, p && p.hasPin, p && p.hasEmail]);
+  if (sig === linkSig) return;
+  linkSig = sig;
+  $('linkBox').hidden = v === '~admin';
+  const body = $('linkBody');
+  if (!state.config.email) { body.replaceChildren(h('p', { class: 'meta', style: 'margin:0' }, 'Ask the admin to send you a setup link.')); return; }
+  if (!p) { body.replaceChildren(h('p', { class: 'meta', style: 'margin:0' }, 'Pick your name above first.')); return; }
+  if (p.hasPin && !p.hasEmail) { body.replaceChildren(h('p', { class: 'meta', style: 'margin:0' }, p.name + " has a PIN but no email on file, so a reset can't be emailed. Ask the admin for a new setup link.")); return; }
+  const input = h('input', { type: 'email', autocomplete: 'email', placeholder: 'you@example.com', 'aria-label': 'Your email' });
+  body.replaceChildren(
+    h('p', { class: 'meta', style: 'margin:0 0 8px' }, p.hasEmail ? 'Enter the email on file for ' + p.name + " and we'll send you a link to set a new PIN." : "Enter your email and we'll send " + p.name + ' a link to set your PIN.'),
+    h('div', { class: 'prow' }, input, h('button', { type: 'button', class: 'amber', onclick: (e) => {
+      if (!input.value.trim()) { toast('Enter your email.', true); return; }
+      run(e.currentTarget, async () => { const d = await post('request_link', { player: p.id, email: input.value }); input.value = ''; toast(d.message); });
+    } }, 'Email me a link')));
+}
+
+$('emailForm').addEventListener('submit', (ev) => {
+  ev.preventDefault();
+  run(ev.submitter, async () => { const d = await post('add_email', { email: $('emEmail').value }); $('emEmail').value = ''; toast(d.message); });
+});
 
 function signOut() { me = null; store('nfl_me', null); render(); }
 
@@ -528,7 +577,7 @@ $('fineForm').addEventListener('submit', (ev) => {
 function renderAdmin() {
   $('adminSec').hidden = !isAdmin();
   if (!isAdmin()) { adminSig = ''; return; }
-  const sig = JSON.stringify([state.players, invites]);
+  const sig = JSON.stringify([state.players, invites, emails, mailOn]);
   if (sig === adminSig) return;   // don't wipe names being typed on the 20s refresh
   adminSig = sig;
   const body = $('adminBody');
@@ -539,15 +588,22 @@ function renderAdmin() {
     const input = h('input', { value: p.name, maxlength: '30', 'aria-label': 'Name for ' + p.name });
     const inv = invites.find((x) => x.player === p.id);
     const status = p.hasPin ? h('span', { class: 'pstat c-yes' }, 'Set up') : inv ? h('span', { class: 'pstat', style: 'color:#B7791F' }, 'Link ready') : h('span', { class: 'pstat c-no' }, 'No link yet');
-    return h('div', { class: 'prow' }, input, status,
-      h('button', { class: 'ghost', onclick: (e) => act('admin_player_rename', { player: p.id, playerName: input.value }, 'Name saved.')(e) }, 'Save name'),
+    const emailInput = h('input', { type: 'email', value: emails[p.id] || '', placeholder: 'No email', 'aria-label': 'Email for ' + p.name });
+    return h('div', { class: 'pcard' },
+     h('div', { class: 'prow' }, input, status,
+      h('button', { class: 'ghost', onclick: (e) => act('admin_player_rename', { player: p.id, playerName: input.value }, 'Name saved.')(e) }, 'Save name')),
+     h('div', { class: 'prow' }, emailInput,
+      h('button', { class: 'ghost', onclick: (e) => act('admin_set_email', { player: p.id, email: emailInput.value }, emailInput.value.trim() ? 'Email saved.' : 'Email cleared.')(e) }, 'Save email'),
+      mailOn && emails[p.id] && h('button', { class: 'ghost', onclick: (e) => act('admin_email_link', { player: p.id }, 'Link emailed to ' + emails[p.id] + '.')(e) }, 'Email link')),
+     h('div', { class: 'prow' },
       inv && h('button', { class: 'amber', onclick: () => shareLink(p.name, inv.code) }, 'Send setup link'),
       h('button', { class: 'ghost', onclick: (e) => {
         if (p.hasPin && !confirm('Wipe ' + p.name + "'s PIN and make a new setup link?\n\nTheir PIN stops working straight away, so anyone using their account is locked out. Send the new link to " + p.name + ' only.')) return;
         act('admin_reset_pin', { player: p.id }, 'New setup link ready for ' + p.name + '. Tap Send setup link.')(e);
       } }, p.hasPin || inv ? 'New link' : 'Make link'),
-      h('button', { class: 'danger', onclick: (e) => { if (confirm('Remove ' + p.name + ' from the team? Their past fines and votes are kept, and you can restore them later.')) act('admin_player_remove', { player: p.id }, p.name + ' removed.')(e); } }, 'Remove'));
+      h('button', { class: 'danger', onclick: (e) => { if (confirm('Remove ' + p.name + ' from the team? Their past fines and votes are kept, and you can restore them later.')) act('admin_player_remove', { player: p.id }, p.name + ' removed.')(e); } }, 'Remove')));
   });
+  const testInput = h('input', { type: 'email', placeholder: 'Send a test to…', 'aria-label': 'Test email address', required: '' });
   const addInput = h('input', { placeholder: 'New player name', maxlength: '30', 'aria-label': 'New player name', required: '' });
   const link = location.origin + '/nfl';
   const linkInput = h('input', { value: link, readonly: '', 'aria-label': 'Team link' });
@@ -560,13 +616,18 @@ function renderAdmin() {
     h('p', { class: 'meta', style: 'margin:0' }, 'This link is for viewing and signing in. To set up, each player needs their own setup link from the Players list below.'),
 
     h('div', { class: 'sub' }, 'Players'),
-    h('p', { class: 'meta', style: 'margin:0 0 10px' }, "Players can't set their own PIN any more. Make a setup link for each player and send it to them privately (not in the group chat). Each link works once and lasts 7 days. If someone says a vote on their account wasn't them, tap New link: their old PIN stops working straight away."),
+    h('p', { class: 'meta', style: 'margin:0 0 10px' }, (mailOn ? "Players set up from the sign-in screen with their email: they get a link that works once, for 24 hours, and their email is saved when they use it. Change an email here if someone used the wrong one, then tap Email link. " : '') + "You can also make a setup link and send it privately (not in the group chat). If someone says a vote on their account wasn't them, tap New link: their old PIN stops working straight away."),
     ...playerRows,
     h('form', { class: 'prow', onsubmit: (ev) => { ev.preventDefault(); run(ev.submitter, async () => { await post('admin_player_add', { playerName: addInput.value }); toast('Player added.'); }); } },
       addInput, h('button', { type: 'submit' }, 'Add player')),
 
     h('div', { class: 'sub' }, 'Fines'),
     h('p', { class: 'meta', style: 'margin:0' }, 'Every fine in the lists above has Change amount and Delete buttons. Open fines also have Close voting, which decides the fine on the votes cast so far. Tap a name in the votes to remove a vote someone made on another person\'s account.'),
+
+    h('div', { class: 'sub' }, 'Email'),
+    h('p', { class: 'meta', style: 'margin:0 0 8px' }, mailOn ? 'Email is switched on.' : "Email is switched off. It turns on once the sending account's details are added in Vercel."),
+    mailOn && h('form', { class: 'prow', onsubmit: (ev) => { ev.preventDefault(); run(ev.submitter, async () => { await post('admin_test_email', { email: testInput.value }); toast('Test email sent to ' + testInput.value + '.'); }); } },
+      testInput, h('button', { type: 'submit' }, 'Send test')),
 
     h('div', { class: 'sub' }, 'Reset every PIN'),
     h('p', { class: 'meta', style: 'margin:0 0 8px' }, "If you don't know which accounts were taken over, this wipes everyone's PIN and makes a new setup link for every player. Nobody can vote until they use their new link."),
