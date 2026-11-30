@@ -1,6 +1,7 @@
 {
   "private": true,
   "dependencies": {
-    "nodemailer": "10.6.1"
+    "nodemailer": "10.6.1",
+    "web-push": "3.6.7"
   }
 }

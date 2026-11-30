@@ -27,6 +27,8 @@ const K = {
   invites: 'nfl:invites',   // setup link code -> { player, exp, email? }
   emails: 'nfl:emails',     // player -> confirmed email
   mail: 'nfl:mail:',        // emails sent per player / overall in the last hour
+  push: 'nfl:push',         // phone endpoint -> { player, sub } for notifications
+  told: 'nfl:told:',        // marks a fine whose 'approved' notification has gone out
 };
 const startingAdminCode = () => String(ADMIN_CODE || process.env.ADMIN_PIN || '7303');
 
@@ -130,6 +132,41 @@ async function makeInvite(players, id, { wipe = true, email = null } = {}) {
   if (old.length) cmds.push(['HDEL', K.invites, ...old]);
   await redis(cmds);
   return code;
+}
+
+// ---- Notifications ----------------------------------------------------------
+// Keys live in Vercel settings VAPID_PUBLIC_KEY / VAPID_PRIVATE_KEY.
+const pushReady = () => !!(process.env.VAPID_PUBLIC_KEY && process.env.VAPID_PRIVATE_KEY);
+let webpush;
+// Sends to every subscribed phone except the players in skip. Never throws: a failed
+// notification must not stop a fine or vote from going through.
+async function notify(players, skip, title, body) {
+  try {
+    if (!pushReady()) return;
+    if (!webpush) {
+      webpush = require('web-push');
+      webpush.setVapidDetails(SITE_URL, process.env.VAPID_PUBLIC_KEY, process.env.VAPID_PRIVATE_KEY);
+    }
+    const [raw] = await redis([['HGETALL', K.push]]);
+    const activeIds = new Set(activeOf(players).map((p) => p.id));
+    const subs = Object.entries(toObj(raw)).map(([endpoint, v]) => ({ endpoint, ...parse(v) }))
+      .filter((s) => activeIds.has(s.player) && !skip.includes(s.player));
+    const payload = JSON.stringify({ title, body, url: '/nfl/' });
+    const dead = [];
+    await Promise.all(subs.map((s) => webpush.sendNotification(s.sub, payload, { TTL: 86400, timeout: 5000 })
+      .catch((e) => { if (e.statusCode === 404 || e.statusCode === 410) dead.push(s.endpoint); else console.error('Push failed:', e.statusCode || e.message); })));
+    if (dead.length) await redis([['HDEL', K.push, ...dead]]);
+  } catch (e) { console.error('Notify error:', e.message); }
+}
+const nameIn = (players, id) => (players.find((p) => p.id === id) || { name: 'Someone' }).name;
+const moneyStr = (n) => '$' + (n % 1 ? n.toFixed(2) : String(n));
+// Called after anything that might have decided a fine. Only the first caller sends.
+async function notifyIfPassed(players, fine) {
+  const [votesRaw] = await redis([['HGETALL', K.votes]]);
+  if (statusOf(fine, votesFor(fine, toObj(votesRaw), players), Date.now()) !== 'passed') return;
+  const [first] = await redis([['SET', K.told + fine.id, '1', 'NX', 'EX', 60 * 86400]]);
+  if (first !== 'OK') return;
+  await notify(players, [], nameIn(players, fine.target) + ' fined ' + moneyStr(fine.amount), fine.reason);
 }
 
 // ---- Email -----------------------------------------------------------------
@@ -273,7 +310,7 @@ async function getState(players) {
   return {
     players: players.map((p) => ({ id: p.id, name: p.name, removed: !!p.removed, hasPin: !!pinMap[p.id], hasEmail: !!emailMap[p.id] })),
     fines,
-    config: { votesNeeded: needFor(players), maxFine: MAX_FINE, email: mailReady() },
+    config: { votesNeeded: needFor(players), maxFine: MAX_FINE, email: mailReady(), pushKey: pushReady() ? process.env.VAPID_PUBLIC_KEY : null },
   };
 }
 
@@ -325,6 +362,18 @@ module.exports = async (req, res) => {
         break;
       }
 
+      case 'push_subscribe': {   // this phone wants notifications for this player
+        await signIn(players, b.player, b.pin);
+        const sub = b.sub || {};
+        if (typeof sub.endpoint !== 'string' || !/^https:\/\//.test(sub.endpoint) || !sub.keys || !sub.keys.p256dh || !sub.keys.auth) throw err(400, "Couldn't turn on notifications on this phone.");
+        await redis([['HSET', K.push, sub.endpoint, JSON.stringify({ player: b.player, sub: { endpoint: sub.endpoint, keys: { p256dh: String(sub.keys.p256dh), auth: String(sub.keys.auth) } } })]]);
+        break;
+      }
+
+      case 'push_unsubscribe':   // the endpoint is a long secret only this phone knows
+        if (b.endpoint) await redis([['HDEL', K.push, String(b.endpoint)]]);
+        break;
+
       case 'setup_check':   // who is this setup link for?
         extra.player = (await getInvite(players, b.code)).player;
         break;
@@ -358,6 +407,7 @@ module.exports = async (req, res) => {
         // The person who writes the fine automatically agrees with it.
         if (fine.by !== fine.target) cmds.push(['HSET', K.votes, fine.id + '|' + fine.by, 'yes']);
         await redis(cmds);
+        await notify(players, [fine.by], 'New fine: ' + nameIn(players, fine.target) + ' ' + moneyStr(fine.amount), fine.reason + ' (from ' + nameIn(players, fine.by) + '). Get voting.');
         break;
       }
 
@@ -371,6 +421,7 @@ module.exports = async (req, res) => {
         // HSETNX only writes if this player has no vote yet — this is the one-vote check.
         const [set] = await redis([['HSETNX', K.votes, fine.id + '|' + b.player, b.vote]]);
         if (set !== 1) throw err(409, "You've already voted on that fine.");
+        if (b.vote === 'yes') await notifyIfPassed(players, fine);
         break;
       }
 
@@ -392,6 +443,7 @@ module.exports = async (req, res) => {
         fine.closed = yes > no ? 'passed' : 'failed';
         fine.closedAt = Date.now();
         await redis([['HSET', K.fines, fine.id, JSON.stringify(fine)]]);
+        if (fine.closed === 'passed') await notifyIfPassed(players, fine);
         break;
       }
 

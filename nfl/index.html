@@ -203,6 +203,10 @@
     </form>
   </section>
 
+  <section id="pushSec" hidden>
+    <div class="panel pad" id="pushBody" style="margin-top:20px"></div>
+  </section>
+
   <section id="emailSec" hidden>
     <h2>Add your email</h2>
     <form class="panel pad" id="emailForm">
@@ -424,6 +428,7 @@ function render() {
   const meP = isPlayer() && state.players.find((x) => x.id === me.id);
   $('emailSec').hidden = !(meP && !meP.hasEmail && state.config.email);
   renderLinkBox();
+  renderPush();
   if (setupFor) $('setupWho').replaceChildren('Hi ', h('b', {}, nameOf(setupFor)), '. Pick the PIN you\'ll use to sign in from now on.');
   fillSelect($('siName'), [...opts, ['~admin', 'Admin']], 'Pick your name');
   fillSelect($('fTarget'), opts, 'Pick a player');
@@ -521,6 +526,50 @@ function updateHint() {
 }
 $('siName').addEventListener('change', updateHint);
 
+// ---- Notifications ------------------------------------------------------
+// Works in the home-screen app on iPhone (iOS 16.4+) and in most browsers on Android/desktop.
+const standalone = () => window.matchMedia('(display-mode: standalone)').matches || navigator.standalone === true;
+const pushSupported = () => 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window;
+const isIOS = /iPhone|iPad|iPod/.test(navigator.userAgent);
+let swReg = null, pushSub = null, pushSig = '';
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('/nfl/sw.js', { scope: '/nfl/' }).then(async (r) => {
+  swReg = r; pushSub = r.pushManager ? await r.pushManager.getSubscription() : null; pushSig = ''; renderPush();
+}).catch(() => {});
+const b64ToBytes = (s) => { const b = atob((s + '='.repeat((4 - s.length % 4) % 4)).replace(/-/g, '+').replace(/_/g, '/')); return Uint8Array.from(b, (c) => c.charCodeAt(0)); };
+
+function renderPush() {
+  const key = state && state.config.pushKey;
+  const show = !!(key && isPlayer());
+  $('pushSec').hidden = !show;
+  if (!show) return;
+  const mode = pushSub ? 'on' : isIOS && !standalone() ? 'ios-browser' : !pushSupported() ? 'unsupported' : Notification.permission === 'denied' ? 'blocked' : 'off';
+  const sig = mode + (swReg ? 1 : 0);
+  if (sig === pushSig) return;
+  pushSig = sig;
+  const text = (t) => h('p', { class: 'meta', style: 'margin:0', 'aria-live': 'polite' }, t);
+  const body = $('pushBody');
+  if (mode === 'on') body.replaceChildren(h('div', { class: 'split', style: 'align-items:center' },
+    h('span', { style: 'font-weight:700' }, '🔔 Notifications are on'), h('button', { class: 'ghost', onclick: (e) => run(e.currentTarget, pushOff) }, 'Turn off')),
+    text("You'll get one when a fine goes up and when a fine is approved."));
+  else if (mode === 'ios-browser') body.replaceChildren(text('Want a notification when fines go up or get approved? Add this site to your Home Screen (Share, then Add to Home Screen), open it from there, and turn notifications on.'));
+  else if (mode === 'unsupported') body.replaceChildren(text("This browser can't show notifications from the site."));
+  else if (mode === 'blocked') body.replaceChildren(text('Notifications are blocked for this site. Turn them on in your phone settings, then come back here.'));
+  else body.replaceChildren(h('div', { class: 'split', style: 'align-items:center;flex-wrap:wrap' },
+    h('span', {}, 'Get a notification when a fine goes up or gets approved.'),
+    h('button', { class: 'amber', disabled: !swReg, onclick: (e) => run(e.currentTarget, pushOn) }, 'Turn on notifications')));
+}
+async function pushOn() {
+  const perm = await Notification.requestPermission();
+  if (perm !== 'granted') { pushSig = ''; renderPush(); throw new Error('Notifications weren\'t allowed.'); }
+  const sub = await swReg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: b64ToBytes(state.config.pushKey) });
+  await post('push_subscribe', { sub: sub.toJSON() });
+  pushSub = sub; pushSig = ''; renderPush(); toast('Notifications are on.');
+}
+async function pushOff() {
+  if (pushSub) { const endpoint = pushSub.endpoint; await pushSub.unsubscribe().catch(() => {}); await post('push_unsubscribe', { endpoint }).catch(() => {}); }
+  pushSub = null; pushSig = ''; renderPush(); toast('Notifications are off.');
+}
+
 // "First time, or forgot your PIN?" on the sign-in screen.
 let linkSig = '';
 function renderLinkBox() {
@@ -548,7 +597,10 @@ $('emailForm').addEventListener('submit', (ev) => {
   run(ev.submitter, async () => { const d = await post('add_email', { email: $('emEmail').value }); $('emEmail').value = ''; toast(d.message); });
 });
 
-function signOut() { me = null; store('nfl_me', null); render(); }
+function signOut() {
+  if (pushSub) { const endpoint = pushSub.endpoint; pushSub.unsubscribe().catch(() => {}); post('push_unsubscribe', { endpoint }).catch(() => {}); pushSub = null; pushSig = ''; }
+  me = null; store('nfl_me', null); render();
+}
 
 $('signinForm').addEventListener('submit', (ev) => {
   ev.preventDefault();
